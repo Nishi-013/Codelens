@@ -1,0 +1,213 @@
+image: docker:latest
+
+services:
+  - docker:dind
+
+variables:
+  DOCKER_TLS_CERTDIR: ""
+  DOCKER_HOST: "tcp://docker:2375"
+
+
+stages:
+  - pre-check
+  - test
+  - build-check
+  - build
+  - deploy
+
+
+pre-check:
+  stage: pre-check
+  tags:
+    - test
+  script:
+    - git config --global user.email "ak922007@dal.ca"
+    - git config --global user.name "agulati"
+    - git fetch origin
+
+    - if git show-ref --verify --quiet refs/heads/$CI_MERGE_REQUEST_SOURCE_BRANCH_NAME; then
+        echo "Branch $CI_MERGE_REQUEST_SOURCE_BRANCH_NAME already exists locally, checking it out...";
+        git checkout $CI_MERGE_REQUEST_SOURCE_BRANCH_NAME;
+      else
+        echo "Branch $CI_MERGE_REQUEST_SOURCE_BRANCH_NAME does not exist locally, creating it...";
+        git checkout -b $CI_MERGE_REQUEST_SOURCE_BRANCH_NAME;
+      fi
+
+    - git merge --log origin/$CI_MERGE_REQUEST_TARGET_BRANCH_NAME
+
+    -   if [ $? -ne 0 ]; then
+
+            echo "Merge conflicts detected!";
+            exit 1;
+        fi
+  only:
+    - merge_requests
+
+test:
+  stage: test
+  tags:
+    - test
+  image: maven:latest
+  services:
+    - name: mongo:latest
+  variables:
+    SPRING_PROFILES_ACTIVE: test
+  script:
+    - cd backend
+    - mvn dependency:go-offline
+    - mvn clean test -Dspring.profiles.active=test -X
+  artifacts:
+    paths:
+      - smells/coverageReports
+  only:
+    - merge_requests
+    - main
+    - Develop
+
+run-sonar-dev:
+  stage: test
+  image: maven:latest
+  tags:
+    - test
+  before_script:
+    - apk update && apk add openssh-client
+    - eval $(ssh-agent -s)
+    - chmod 600 $ID_RSA
+    - ssh-add $ID_RSA
+  script:
+    - cd backend
+    - mvn clean verify sonar:sonar -Dsonar.projectKey=Codelens-dev -Dsonar.host.url=http://csci5308-vm1.research.cs.dal.ca:9000 -Dsonar.login=sqp_70f34ccac785a13e5677cbf6b621039bb3dbb8b8
+  only:
+    - merge_requests
+    - Develop
+
+analyze_designite:
+  stage: test
+  tags:
+    - test
+  image: maven:3.9-eclipse-temurin-22
+  script:
+    - wget "https://www.designite-tools.com/assets/DesigniteJava.jar"
+    - java -jar DesigniteJava.jar -ci -repo $CI_PROJECT_PATH/backend -pat $PAT -o designite_output
+  artifacts:
+    paths:
+      - designite_output
+  only:
+   - merge_requests
+   - main
+   - Develop
+
+build-check-dev:
+  stage: build-check
+  tags:
+    - test
+  script:
+    - docker --version
+    - cd docker
+    - docker compose -f docker-compose-dev.yml build
+  only:
+    - merge_requests
+    - Develop
+
+build-check-prod:
+  stage: build-check
+  tags:
+    - test
+  script:
+    - docker --version
+    - cd docker
+    - docker compose -f docker-compose-prod.yml build
+  only:
+    - main
+
+
+build-dev:
+  stage: build
+
+  tags:
+    - test
+  script:
+    - docker --version
+    - cd docker
+    - docker login -u $DOCKER_USER -p $DOCKER_PASS docker.io
+    - docker ps -a -q --filter "name=codelens-frontend-dev" | xargs -r docker rm -f
+    - docker ps -a -q --filter "name=codelens-backend-dev" | xargs -r docker rm -f
+    - docker images -q "14042000/codelens-frontend-dev" | xargs -r docker rmi -f
+    - docker images -q "14042000/codelens-backend-dev" | xargs -r docker rmi -f
+    - docker-compose -f docker-compose-dev.yml build
+    - docker tag docker-frontend docker.io/14042000/codelens-frontend-dev:$CI_COMMIT_SHORT_SHA
+    - docker tag docker-backend docker.io/14042000/codelens-backend-dev:$CI_COMMIT_SHORT_SHA
+    - docker push docker.io/14042000/codelens-frontend-dev:$CI_COMMIT_SHORT_SHA
+    - docker push docker.io/14042000/codelens-backend-dev:$CI_COMMIT_SHORT_SHA
+  only:
+    - Develop
+
+build-prod:
+  stage: build
+  tags:
+    - test
+  script:
+    - docker --version
+    - cd docker
+    - docker login -u $DOCKER_USER -p $DOCKER_PASS docker.io
+    - docker ps -a -q --filter "name=codelens-frontend" | xargs -r docker rm -f
+    - docker ps -a -q --filter "name=codelens-backend" | xargs -r docker rm -f
+    - docker images -q "docker.io/14042000/codelens-frontend" | xargs -r docker rmi -f
+    - docker images -q "docker.io/14042000/codelens-backend" | xargs -r docker rmi -f
+    - docker-compose -f docker-compose-prod.yml build
+    - docker tag docker-backend docker.io/14042000/codelens-backend:$CI_COMMIT_SHORT_SHA
+    - docker tag docker-frontend docker.io/14042000/codelens-frontend:$CI_COMMIT_SHORT_SHA
+    - docker push docker.io/14042000/codelens-backend:$CI_COMMIT_SHORT_SHA
+    - docker push docker.io/14042000/codelens-frontend:$CI_COMMIT_SHORT_SHA
+
+  only:
+    - main
+
+deploy-dev:
+  stage: deploy
+  image: alpine:latest
+  tags:
+    - test
+  before_script:
+    - apk update && apk add openssh-client
+    - eval $(ssh-agent -s)
+    - chmod 600 $ID_RSA
+    - ssh-add $ID_RSA
+  script:
+    - ssh -i $ID_RSA -o StrictHostKeyChecking=no "$SERVER_USER@$SERVER_IP" "docker network create codelens_network || true ; echo 'Connection test successful!'"
+    - ssh -i $ID_RSA -o StrictHostKeyChecking=no "$SERVER_USER@$SERVER_IP" "docker login -u "$DOCKER_USER" -p "$DOCKER_PASS" docker.io"
+    - ssh -i $ID_RSA -o StrictHostKeyChecking=no "$SERVER_USER@$SERVER_IP" "docker pull docker.io/14042000/codelens-frontend-dev:$CI_COMMIT_SHORT_SHA"
+    - ssh -i $ID_RSA -o StrictHostKeyChecking=no "$SERVER_USER@$SERVER_IP" "docker pull docker.io/14042000/codelens-backend-dev:$CI_COMMIT_SHORT_SHA"
+    - ssh -i $ID_RSA -o StrictHostKeyChecking=no "$SERVER_USER@$SERVER_IP" "docker container rm -f codelens-backend-dev codelens-frontend-dev || true"
+    - ssh -i $ID_RSA -o StrictHostKeyChecking=no "$SERVER_USER@$SERVER_IP" "docker run -d -p 8080:8080 --name codelens-backend-dev --network=codelens_network -e SPRING_PROFILES_ACTIVE=docker --restart=always 14042000/codelens-backend-dev:$CI_COMMIT_SHORT_SHA"
+    - ssh -i $ID_RSA -o StrictHostKeyChecking=no "$SERVER_USER@$SERVER_IP" "docker run -d -p 3000:80 --name codelens-frontend-dev --network=codelens_network --restart=always 14042000/codelens-frontend-dev:$CI_COMMIT_SHORT_SHA"
+
+  environment:
+    name: development
+    url: http://$SERVER_IP:3000
+  only:
+    - Develop
+
+deploy-prod:
+  stage: deploy
+  image: alpine:latest
+  tags:
+    - test
+  before_script:
+    - apk update && apk add openssh-client
+    - eval $(ssh-agent -s)
+    - chmod 600 $ID_RSA
+    - ssh-add $ID_RSA
+  script:
+    - ssh -i $ID_RSA -o StrictHostKeyChecking=no "$SERVER_USER@$SERVER_IP" "docker network create codelens_network || true ; echo 'Connection test successful!'"
+    - ssh -i $ID_RSA -o StrictHostKeyChecking=no "$SERVER_USER@$SERVER_IP" "docker login -u "$DOCKER_USER" -p "$DOCKER_PASS" docker.io"
+    - ssh -i $ID_RSA -o StrictHostKeyChecking=no "$SERVER_USER@$SERVER_IP" "docker pull docker.io/14042000/codelens-frontend:$CI_COMMIT_SHORT_SHA"
+    - ssh -i $ID_RSA -o StrictHostKeyChecking=no "$SERVER_USER@$SERVER_IP" "docker pull docker.io/14042000/codelens-backend:$CI_COMMIT_SHORT_SHA"
+    - ssh -i $ID_RSA -o StrictHostKeyChecking=no "$SERVER_USER@$SERVER_IP" "docker container rm -f codelens-backend codelens-frontend || true"
+    - ssh -i $ID_RSA -o StrictHostKeyChecking=no "$SERVER_USER@$SERVER_IP" "docker run -d -p 8000:8080 --name codelens-backend --network=codelens_network -e SPRING_PROFILES_ACTIVE=prod --restart=always 14042000/codelens-backend:$CI_COMMIT_SHORT_SHA"
+    - ssh -i $ID_RSA -o StrictHostKeyChecking=no "$SERVER_USER@$SERVER_IP" "docker run -d -p 5173:80 --name codelens-frontend --network=codelens_network --restart=always 14042000/codelens-frontend:$CI_COMMIT_SHORT_SHA"
+  environment:
+    name: production
+    url: http://$SERVER_IP:5173
+  only:
+    - main
